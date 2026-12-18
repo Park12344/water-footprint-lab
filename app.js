@@ -3,6 +3,7 @@ import { readTable, coefficient } from "./csv.js";
 const byId = id => document.getElementById(id);
 const put = (id, text) => { byId(id).textContent = text; };
 const litres = new Intl.NumberFormat("ko-KR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const scenarioNum = new Intl.NumberFormat("ko-KR", { minimumFractionDigits: 1, maximumFractionDigits: 2 });
 const precise = new Intl.NumberFormat("ko-KR", { maximumSignificantDigits: 15 });
 const displayedProduct = new Intl.NumberFormat("ko-KR", { minimumFractionDigits: 1, maximumFractionDigits: 12 });
 const emptyValue = "—";
@@ -13,6 +14,7 @@ const components = [
 ];
 const foodColumns = ["품목명", "생산지역", ...components.map(c => c.column), "원문단위", "발표연도", "산정범위", "자료명", "표쪽", "출처URL"];
 const productColumns = ["회사", "모델명", "인증연도", "기준단위", "인증값", "지표단위", "자료명", "출처URL", "수치표URL"];
+const scenarioColumns = ["scenario", "direct_m3_day", "power_kwh_day", "water_l_kwh"];
 let foods = [];
 let products = [];
 
@@ -126,6 +128,203 @@ function showProduct() {
   inputError("quantity", "quantity-error", message);
 }
 
+function parseScenarioNumber(raw, label) {
+  const text = String(raw ?? "").trim();
+  if (text === "") return { ok: false, message: label + " 빈칸" };
+  if (!/^-?(?:\d+\.?\d*|\.\d+)$/.test(text)) {
+    return { ok: false, message: label + " 숫자 형식 오류(" + text + ")" };
+  }
+  const value = Number(text);
+  if (!Number.isFinite(value)) return { ok: false, message: label + " 범위 초과" };
+  if (value < 0) return { ok: false, message: label + " 음수(" + text + ")" };
+  return { ok: true, value };
+}
+
+function svgEl(tag, attrs = {}, text = "") {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+  if (text !== "") el.textContent = text;
+  return el;
+}
+
+function niceAxisScale(maxVal) {
+  if (maxVal <= 0) return { max: 10, step: 2 };
+  const roughStep = maxVal / 5;
+  const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
+  const norm = roughStep / mag;
+  const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
+  const top = Math.ceil(maxVal / step) * step;
+  return { max: top === maxVal ? top + step : top, step };
+}
+
+function renderScenarioChart(validRows) {
+  const container = byId("scenario-chart");
+  container.replaceChildren();
+  if (validRows.length === 0) {
+    const p = document.createElement("p");
+    p.className = "subtext";
+    p.textContent = "표시할 유효한 시나리오 데이터가 없습니다.";
+    container.appendChild(p);
+    return;
+  }
+
+  const width = Math.max(440, 120 + validRows.length * 130);
+  const height = 310;
+  const pad = { top: 42, right: 24, bottom: 52, left: 64 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+  const maxTotal = Math.max(...validRows.map(r => r.total), 0);
+  const { max: yMax, step } = niceAxisScale(maxTotal);
+
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${width} ${height}`,
+    role: "img",
+    "aria-label": "시나리오별 공장 직접 소비 D와 전력 간접 소비 I 누적 막대그래프 (단위: m³/일)",
+  });
+
+  // 세로축 단위 제목
+  svg.appendChild(svgEl("text", {
+    x: 10, y: 22, fill: "#193f37", "font-size": 12, "font-weight": "700",
+  }, "단위: m³/일"));
+
+  // 가로 눈금선과 Y축 눈금값
+  for (let val = 0; val <= yMax + step * 0.001; val += step) {
+    const clamped = Math.min(val, yMax);
+    const y = pad.top + plotH - (clamped / yMax) * plotH;
+    svg.appendChild(svgEl("line", {
+      x1: pad.left, y1: y, x2: pad.left + plotW, y2: y,
+      stroke: clamped === 0 ? "#4f645e" : "#dce4e1",
+      "stroke-width": clamped === 0 ? 1.5 : 1,
+    }));
+    svg.appendChild(svgEl("text", {
+      x: pad.left - 10, y: y + 4, "text-anchor": "end",
+      fill: "#445852", "font-size": 12,
+    }, precise.format(Math.round(clamped * 100) / 100)));
+  }
+
+  // Y축 세로선
+  svg.appendChild(svgEl("line", {
+    x1: pad.left, y1: pad.top, x2: pad.left, y2: pad.top + plotH,
+    stroke: "#4f645e", "stroke-width": 1.5,
+  }));
+
+  // 시나리오별 누적 막대 (아래: D, 위: I)
+  const slotW = plotW / validRows.length;
+  const barW = Math.min(68, slotW * 0.54);
+
+  validRows.forEach((row, index) => {
+    const cx = pad.left + slotW * (index + 0.5);
+    const bx = cx - barW / 2;
+    const directH = (row.direct / yMax) * plotH;
+    const indirectH = (row.indirect / yMax) * plotH;
+    const directY = pad.top + plotH - directH;
+    const indirectY = directY - indirectH;
+
+    if (directH > 0) {
+      svg.appendChild(svgEl("rect", {
+        x: bx, y: directY, width: barW, height: directH,
+        fill: "#1f6f5c",
+      }));
+      if (directH >= 20) {
+        svg.appendChild(svgEl("text", {
+          x: cx, y: directY + directH / 2 + 4, "text-anchor": "middle",
+          fill: "#ffffff", "font-size": 12, "font-weight": "600",
+        }, scenarioNum.format(row.direct)));
+      }
+    }
+
+    if (indirectH > 0) {
+      svg.appendChild(svgEl("rect", {
+        x: bx, y: indirectY, width: barW, height: indirectH,
+        fill: "#2b7bba",
+      }));
+      if (indirectH >= 20) {
+        svg.appendChild(svgEl("text", {
+          x: cx, y: indirectY + indirectH / 2 + 4, "text-anchor": "middle",
+          fill: "#ffffff", "font-size": 12, "font-weight": "600",
+        }, scenarioNum.format(row.indirect)));
+      }
+    }
+
+    // 합계 T 라벨 (막대 꼭대기)
+    svg.appendChild(svgEl("text", {
+      x: cx, y: indirectY - 8, "text-anchor": "middle",
+      fill: "#193f37", "font-size": 13, "font-weight": "700",
+    }, scenarioNum.format(row.total)));
+
+    // 시나리오 이름 (X축)
+    svg.appendChild(svgEl("text", {
+      x: cx, y: pad.top + plotH + 24, "text-anchor": "middle",
+      fill: "#1f2e2a", "font-size": 13, "font-weight": "600",
+    }, row.scenario));
+  });
+
+  container.appendChild(svg);
+}
+
+function renderScenarios(rawRows) {
+  const tbody = byId("scenario-tbody");
+  const errorBox = byId("scenario-error");
+  tbody.replaceChildren();
+
+  const validRows = [];
+  const allErrors = [];
+
+  rawRows.forEach((row, index) => {
+    const rowLabel = (row["scenario"] ?? "").trim() || `${index + 1}번째 행`;
+    const rowErrors = [];
+
+    if ((row["scenario"] ?? "").trim() === "") rowErrors.push("시나리오 이름 빈칸");
+    const dRes = parseScenarioNumber(row["direct_m3_day"], "직접 소비 D");
+    const eRes = parseScenarioNumber(row["power_kwh_day"], "구매 전력 E");
+    const cRes = parseScenarioNumber(row["water_l_kwh"], "전력 물 소비계수 c");
+
+    if (!dRes.ok) rowErrors.push(dRes.message);
+    if (!eRes.ok) rowErrors.push(eRes.message);
+    if (!cRes.ok) rowErrors.push(cRes.message);
+
+    const tr = document.createElement("tr");
+    const addCell = (text, className = "") => {
+      const td = document.createElement("td");
+      td.textContent = text;
+      if (className) td.className = className;
+      tr.appendChild(td);
+    };
+
+    if (rowErrors.length > 0) {
+      tr.className = "is-error";
+      const reason = "입력 오류 (" + rowErrors.join(", ") + ")";
+      allErrors.push(`${rowLabel}: ${rowErrors.join(", ")}`);
+      addCell(rowLabel);
+      addCell(emptyValue);
+      addCell(emptyValue);
+      addCell(emptyValue);
+      addCell(reason, "scenario-status-err");
+    } else {
+      const direct = dRes.value;
+      const indirect = (eRes.value * cRes.value) / 1000;
+      const total = direct + indirect;
+      validRows.push({ scenario: rowLabel, direct, indirect, total });
+      addCell(rowLabel);
+      addCell(scenarioNum.format(direct));
+      addCell(scenarioNum.format(indirect));
+      addCell(scenarioNum.format(total));
+      addCell("정상", "scenario-status-ok");
+    }
+    tbody.appendChild(tr);
+  });
+
+  if (allErrors.length > 0) {
+    errorBox.textContent = "입력 오류가 감지되었습니다 — " + allErrors.join(" / ");
+    errorBox.hidden = false;
+  } else {
+    errorBox.textContent = "";
+    errorBox.hidden = true;
+  }
+
+  renderScenarioChart(validRows);
+}
+
 async function loadFoods() {
   try {
     const raw = await readTable("./data/foods.csv", foodColumns);
@@ -158,6 +357,16 @@ async function loadProducts() {
   }
 }
 
+async function loadScenarios() {
+  try {
+    const raw = await readTable("./data/scenarios.csv", scenarioColumns);
+    renderScenarios(raw);
+    byId("scenario-load").hidden = true;
+  } catch (error) {
+    put("scenario-load", "시나리오 CSV를 읽지 못했습니다. " + error.message);
+  }
+}
+
 const tabs = [byId("tab-food"), byId("tab-industry")];
 function activate(index) {
   tabs.forEach((tab, i) => {
@@ -167,7 +376,7 @@ function activate(index) {
     byId(tab.getAttribute("aria-controls")).hidden = !active;
   });
   put("intro", index === 0 ? "식재료의 중량을 바꾸며 국내 재배 단계에서 소비된 물의 양을 살펴보세요." :
-    "제품 수량에 해당하는 인증값을 구하고, 국내 사업장 전체의 연간 물수지를 검산해 보세요.");
+    "제품 인증값, 국내 사업장 물수지, 그리고 반도체 물발자국 시나리오를 비교해 보세요.");
 }
 tabs.forEach((tab, i) => {
   tab.addEventListener("click", () => activate(i));
@@ -209,3 +418,4 @@ byId("product-select").addEventListener("change", showProduct);
 byId("quantity").addEventListener("input", showProduct);
 loadFoods();
 loadProducts();
+loadScenarios();
